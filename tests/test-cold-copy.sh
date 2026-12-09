@@ -181,17 +181,68 @@ podman-remote() {
         *) echo "tcp" >> "$PGT/calls"; echo dump; [ "$TCP" = ok ] ;;
     esac
 }
-pg_case() { # <socket ok|no> <tcp ok|no>: prints the attempts, then kept|dropped
-    SOCK=$1 TCP=$2; rm -f "$PGT/calls" "$PGT/stage/db.example/backups/all-databases.sql"
+pg_case() { # <socket ok|no> <tcp ok|no>: prints the attempts, kept|dropped, then archive_failed
+    SOCK=$1 TCP=$2 archive_failed=0
+    rm -f "$PGT/calls" "$PGT/stage/db.example/backups/all-databases.sql"
     dump_postgresql_databases "$PGT/stage" >/dev/null
     tr '\n' ' ' < "$PGT/calls"
-    [ -s "$PGT/stage/db.example/backups/all-databases.sql" ] && echo kept || echo dropped
+    [ -s "$PGT/stage/db.example/backups/all-databases.sql" ] && printf 'kept ' || printf 'dropped '
+    echo "$archive_failed"
 }
-exp "a socket dump needs no fallback"     "socket kept"         "$(pg_case ok no)"
-exp "a refused socket falls back to TCP"  "socket tcp kept"     "$(pg_case no ok)"
-exp "every attempt failing drops the file" "socket tcp tcp dropped" "$(pg_case no no)"
+exp "a socket dump needs no fallback"     "socket kept 0"         "$(pg_case ok no)"
+exp "a refused socket falls back to TCP"  "socket tcp kept 0"     "$(pg_case no ok)"
+exp "every attempt failing drops the file and marks the run failed" \
+    "socket tcp tcp dropped 1" "$(pg_case no no)"
 unset -f podman-remote
 rm -rf "$PGT"
+
+echo "=== pbs.sh: a failed database dump fails the Servers backup ==="
+# A failed dump was only a warning: the unit exited 0 and pCloud kept the old
+# copy, so the ROTV breakage showed up only as Nagios aging days later (a2496).
+# A failed MariaDB dump must mark the run, and backup_Servers must still sync
+# /srv and then return nonzero, so backup() reports it and runs the next module.
+MDT=$(mktemp -d)
+mkdir -p "$MDT/srv/db.example/data/mariadb" "$MDT/stage"
+eval "$(sed -n '/^dump_mariadb_databases() {/,/^}/p' "$PBS" | sed "s#/srv/#$MDT/srv/#g")"
+podman-remote() { case " $* " in *" ps "*) echo db.example ;; *) [ "$MARIA" = ok ] ;; esac; }
+md_case() { # <ok|no>: prints archive_failed after the dump
+    MARIA=$1 archive_failed=0
+    dump_mariadb_databases "$MDT/stage" >/dev/null
+    echo "$archive_failed"
+}
+exp "a good MariaDB dump leaves the run clean"   0 "$(md_case ok)"
+exp "a failed MariaDB dump marks the run failed" 1 "$(md_case no)"
+unset -f podman-remote dump_mariadb_databases
+
+# backup_Servers with every outside call stubbed; rclone logs what it was asked.
+eval "$(sed -n '/^backup_Servers() {/,/^}/p' "$PBS" | sed 's#/usr/bin/rclone#rclone_stub#g')"
+eval "$(sed -n '/^backup() {/,/^}/p' "$PBS")"
+rclone_checkers=1 rclone_transfers=1 rclone_stats=
+rclone_stub() { echo "$1 ${*: -2:1}" >> "$MDT/rclone"; }
+hostname() { echo host.example; }
+debug() { :; }
+dump_mariadb_databases() { [ "$DUMP" = ok ] || archive_failed=1; }
+dump_postgresql_databases() { :; }
+backup_sqlite_databases() { :; }
+backup_host_config() { :; }
+backup_srv_metadata() { :; }
+srv_case() { # <ok|no>: prints the module's status, then whether /srv was synced
+    DUMP=$1 rotations=Weekly-1; rm -f "$MDT/rclone"
+    backup_Servers >/dev/null; local rc=$?
+    grep -q '^sync /srv$' "$MDT/rclone" 2>/dev/null && echo "$rc synced" || echo "$rc unsynced"
+}
+exp "a clean Servers run returns 0"                         "0 synced" "$(srv_case ok)"
+exp "a failed dump still syncs /srv, then returns nonzero"  "1 synced" "$(srv_case no)"
+modules="ServersStub PassB"
+backup_ServersStub() { DUMP=no rotations=Weekly-1; backup_Servers >/dev/null; }
+backup_PassB() { echo ran > "$MDT/next"; }
+backup; got=$?
+exp "backup() reports the failed module and still runs the next one" "1 ran" \
+    "$got $(cat "$MDT/next" 2>/dev/null)"
+unset -f rclone_stub hostname debug dump_mariadb_databases dump_postgresql_databases \
+    backup_sqlite_databases backup_host_config backup_srv_metadata backup_Servers \
+    backup_ServersStub backup_PassB backup
+rm -rf "$MDT"
 
 echo
 echo "Results: $PASS passed, $FAIL failed"
