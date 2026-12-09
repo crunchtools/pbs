@@ -696,8 +696,9 @@ dump_mariadb_databases() {
 			podman-remote --url unix:///run/podman/podman.sock exec "$svcname" mysqldump --all-databases \
 				> "$staging_dir/$svcname/backups/all-databases.sql" 2>/dev/null
 			if [ $? -ne 0 ]; then
-				echo "Warning: MariaDB dump failed for $svcname"
+				echo "Error: MariaDB dump failed for $svcname"
 				rm -f "$staging_dir/$svcname/backups/all-databases.sql"
+				archive_failed=1
 			fi
 		else
 			archive_stopped_database "$dbdir" "$staging_dir" "$svcname" || archive_failed=1
@@ -729,8 +730,9 @@ dump_postgresql_databases() {
 				podman-remote --url unix:///run/podman/podman.sock exec "$svcname" pg_dumpall \
 					> "$staging_dir/$svcname/backups/all-databases.sql" 2>/dev/null
 				if [ $? -ne 0 ]; then
-					echo "Warning: PostgreSQL dump failed for $svcname"
+					echo "Error: PostgreSQL dump failed for $svcname"
 					rm -f "$staging_dir/$svcname/backups/all-databases.sql"
+					archive_failed=1
 				fi
 			fi
 		else
@@ -930,6 +932,16 @@ backup_Servers() {
 		done
 
 		rm -rf "$staging_dest" "$staging_overlay"
+
+		# A failed dump used to be a warning and an exit 0, and pCloud kept
+		# the previous copy, so the ROTV dumps that stopped on 2026-12-05
+		# surfaced only as Nagios aging days later (a2496). Everything else
+		# is still synced first; the module then fails and backup() carries
+		# on to the next one.
+		if [ "$archive_failed" -ne 0 ]; then
+			echo "Error: server backup is missing a database dump or archive, see errors above"
+			return 1
+		fi
 	else
 		echo "Error: no rotation specified. Please select from one of: Weekly-1, Monthly-1, or Monthly-2"
 	fi
