@@ -716,6 +716,12 @@ dump_postgresql_databases() {
 		if podman-remote --url unix:///run/podman/podman.sock ps --format '{{.Names}}' 2>/dev/null | grep -q "^${svcname}$"; then
 			mkdir -p "$staging_dir/$svcname/backups"
 			echo "Dumping PostgreSQL for $svcname"
+			# The local socket first: a container whose runtime env sets
+			# PGHOST=localhost sends a bare pg_dumpall over TCP, where an image
+			# that gives postgres only peer auth on the socket refuses it. That
+			# silently dropped both ROTV dumps from 2026-12-05 (a2490).
+			podman-remote --url unix:///run/podman/podman.sock exec "$svcname" pg_dumpall -h /run/postgresql -U postgres \
+				> "$staging_dir/$svcname/backups/all-databases.sql" 2>/dev/null ||
 			podman-remote --url unix:///run/podman/podman.sock exec "$svcname" pg_dumpall -U postgres \
 				> "$staging_dir/$svcname/backups/all-databases.sql" 2>/dev/null
 			if [ $? -ne 0 ]; then
