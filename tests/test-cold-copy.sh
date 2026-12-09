@@ -166,6 +166,33 @@ modules="PassB"
 verify && { echo "  PASS: all modules passing passes -V"; PASS=$((PASS + 1)); } \
        || { echo "  FAIL: a clean verify reported failure"; FAIL=$((FAIL + 1)); }
 
+echo "=== pbs.sh: PostgreSQL dumps try the local socket first ==="
+# rotv and images-rotv set PGHOST=localhost at runtime and, since 2026-12-02,
+# let postgres in only over the socket, so a bare pg_dumpall failed password
+# auth and both ROTV dumps were skipped with a warning (a2490). podman-remote is
+# a stub that logs each pg_dumpall's arguments; SOCK and TCP pick which succeed.
+PGT=$(mktemp -d)
+mkdir -p "$PGT/srv/db.example/data/pgdata" "$PGT/stage"
+eval "$(sed -n '/^dump_postgresql_databases() {/,/^}/p' "$PBS" | sed "s#/srv/#$PGT/srv/#g")"
+podman-remote() {
+    case " $* " in
+        *" ps "*) echo db.example ;;
+        *" -h /run/postgresql "*) echo "socket" >> "$PGT/calls"; echo dump; [ "$SOCK" = ok ] ;;
+        *) echo "tcp" >> "$PGT/calls"; echo dump; [ "$TCP" = ok ] ;;
+    esac
+}
+pg_case() { # <socket ok|no> <tcp ok|no>: prints the attempts, then kept|dropped
+    SOCK=$1 TCP=$2; rm -f "$PGT/calls" "$PGT/stage/db.example/backups/all-databases.sql"
+    dump_postgresql_databases "$PGT/stage" >/dev/null
+    tr '\n' ' ' < "$PGT/calls"
+    [ -s "$PGT/stage/db.example/backups/all-databases.sql" ] && echo kept || echo dropped
+}
+exp "a socket dump needs no fallback"     "socket kept"         "$(pg_case ok no)"
+exp "a refused socket falls back to TCP"  "socket tcp kept"     "$(pg_case no ok)"
+exp "every attempt failing drops the file" "socket tcp tcp dropped" "$(pg_case no no)"
+unset -f podman-remote
+rm -rf "$PGT"
+
 echo
 echo "Results: $PASS passed, $FAIL failed"
 [ "$FAIL" -eq 0 ]
