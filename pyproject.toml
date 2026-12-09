@@ -38,6 +38,9 @@ skip = ["semgrep"]
 
 [tool.sdlc]
 repo-kinds = ["container-image"]
+# The Containerfile LABEL carries the version too; release preflight refuses
+# a file that names the version without being listed here.
+version-files = ["Containerfile"]
 
 [tool.sdlc.image]
 # Written by crunchtools/sdlc's scripts/convert_repo.py: moved from the workflows.
