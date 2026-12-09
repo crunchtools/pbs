@@ -6,14 +6,19 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+## [3.1.0] - 2026-12-09
+
 ### Changed
 
 - ci.yml's `gate` job gains `id-token: write`, so sdlc's scott-rules check can ask the Ashigaru Desk whether Scott approved a fenced rule change (a2271).
 
-
 ### Fixed
 
 - `.sdlc/bin/sdlc` is sdlc's current bootstrap again: cosign comes from Red Hat's hardened image on registry.access.redhat.com, never ghcr.io (a2130).
+- Weekly server backups dump PostgreSQL over the container's local socket first, so databases that only let the postgres user in over the socket (both Roots of the Valley databases since their Dec 2 release) are backed up again instead of silently skipped.
+- A release can now be started with its work item attached, which the current release tooling sends; before, starting a release was refused.
+- A weekly server backup whose database dump fails now ends as a failed run instead of a warning, so a broken dump is caught the same day rather than days later when the old copy ages out. The rest of the backup still runs and uploads first.
+- The release step now updates the version label in the container image definition, so a new release can be cut again.
 
 ## [3.0.0] - 2026-11-25
 
