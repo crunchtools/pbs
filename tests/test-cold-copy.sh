@@ -251,21 +251,30 @@ echo "=== pbs.sh: a file that vanished mid-copy is not a failed cold copy ==="
 # logged, with the paths shortened. Only exit 1 with every error on the list is
 # forgiven; one error of any other kind keeps the item failed.
 CCT=$(mktemp -d)
-eval "$(sed -n '/^cold_vanished_re=/p; /^cold_only_vanished() {/,/^}/p' "$PBS")"
+eval "$(sed -n '/^cold_only_vanished() {/,/^}$/p' "$PBS")"
 V1='2026/12/02 11:40:24 ERROR : breetai.example/Projects-deleted/2026-12-02/x/.claude.json: Failed to copy: failed to open source object: pcloud error: File not found. (2009)'
 V2='2026/12/02 11:46:33 ERROR : dolza.example/Projects/seat/.venv/lib/x.py: Failed to copy: failed to open source object: pcloud error: 404 Not Found (404)'
-V3='2026/12/03 07:44:44 ERROR : dolza.example/Projects/seat/docs: Failed to update directory timestamp or metadata: chtimes /data/pcloud/Backups/Servers/dolza.example/Projects/seat/docs: no such file or directory'
+V3='2026/12/03 07:44:44 ERROR : dolza.example/Projects/seat/.venv: Failed to update directory timestamp or metadata: chtimes /data/pcloud/Backups/Servers/dolza.example/Projects/seat/.venv: no such file or directory'
 V4='2026/12/03 07:44:44 ERROR : Local file system at /data/pcloud/Backups/Servers: not deleting files as there were IO errors'
-V5='2026/12/03 07:44:44 ERROR : Local file system at /data/pcloud/Backups/Servers: failed to set directory modtime: 20 errors: last error: chtimes /data/pcloud/Backups/Servers/a/b: no such file or directory'
+V5='2026/12/03 07:44:44 ERROR : Local file system at /data/pcloud/Backups/Servers: failed to set directory modtime: 20 errors: last error: chtimes /data/pcloud/Backups/Servers/dolza.example/Projects/seat: no such file or directory'
 ATT='2026/12/03 07:44:44 ERROR : Attempt 3/3 failed with 526 errors and: failed to set directory modtime: 20 errors: last error: chtimes /data/x: no such file or directory'
 STATS='2026/12/03 07:44:44 NOTICE:    1.2 GiB / 1.2 GiB, 100%, 0 B/s, ETA -'
 NOSPC='2026/12/03 07:44:44 ERROR : a/b.bin: Failed to copy: write /data/pcloud/Backups/Servers/a/b.bin: no space left on device'
 TOKEN='2026/12/03 07:44:44 ERROR : a/b.bin: Failed to copy: failed to open source object: pcloud error: Log in failed. (2000)'
-cov() { printf '%s\n' "$@" > "$CCT/log"; cold_only_vanished "$CCT/log" && echo yes || echo no; }
+# A destination folder gone with nothing vanished under it, and one outside the item.
+UNREL='2026/12/03 07:44:44 ERROR : gloval.example/srv/app: Failed to update directory timestamp or metadata: chtimes /data/pcloud/Backups/Servers/gloval.example/srv/app: no such file or directory'
+OUTSIDE='2026/12/03 07:44:44 ERROR : x: Failed to update directory timestamp or metadata: chtimes /data/pcloud/Documents/dolza.example/Projects/seat: no such file or directory'
+# A sibling whose name only starts like the vanished file's folder.
+PREFIX='2026/12/03 07:44:44 ERROR : dolza.example/Projects/se: Failed to update directory timestamp or metadata: chtimes /data/pcloud/Backups/Servers/dolza.example/Projects/se: no such file or directory'
+cov() { printf '%s\n' "$@" > "$CCT/log"; cold_only_vanished "$CCT/log" /data/pcloud/Backups/Servers >/dev/null && echo yes || echo no; }
 exp "every error a vanished source file is forgiven"      yes "$(cov "$STATS" "$V1" "$V2" "$V3" "$V4" "$V5" "$ATT")"
 exp "a full disk among the vanished files is not"         no  "$(cov "$V1" "$V2" "$NOSPC" "$ATT")"
 exp "a pCloud login failure is not a vanished file"       no  "$(cov "$V1" "$TOKEN")"
 exp "a log with no errors at all proves nothing"          no  "$(cov "$STATS")"
+exp "a missing destination folder with nothing vanished under it is not" no "$(cov "$V1" "$V2" "$UNREL")"
+exp "a missing destination folder outside the item is not" no "$(cov "$V2" "$OUTSIDE")"
+exp "a folder that only shares a name prefix is not"     no  "$(cov "$V2" "$PREFIX")"
+exp "folder errors alone, with no vanished file, are not" no  "$(cov "$V3" "$V4")"
 
 # backup_ColdCopy itself, rclone stubbed: the marker must say 0 for a vanish-only
 # exit 1 and keep a real failure, and the module must fail only for the latter.
@@ -281,7 +290,7 @@ rclone_stub() {
     case $1 in
         rcat) cat > "$CCT/marker" ;;
         sync) [ "${*: -2:1}" = pcloud:Backups/Servers ] || return 0
-              printf '%s\n' "${SERVERS_LOG[@]}" >&2; return "$SERVERS_RC" ;;
+              printf '%s\n' "${SERVERS_LOG[@]}" | sed "s#/data/#$cold_dest/#g" >&2; return "$SERVERS_RC" ;;
     esac
 }
 cc_case() { # <rclone exit> <log lines...>: prints the module status, then Servers' marker status
@@ -290,8 +299,9 @@ cc_case() { # <rclone exit> <log lines...>: prints the module status, then Serve
     echo "$rc $(awk -F'|' '$2 == "Backups/Servers" {print $6}' "$CCT/marker")"
 }
 exp "a clean Servers copy is clean"                       "0 0" "$(cc_case 0 "$STATS")"
-exp "a vanish-only exit 1 is a clean copy in the marker"  "0 0" "$(cc_case 1 "$V1" "$V3" "$ATT")"
+exp "a vanish-only exit 1 is a clean copy in the marker"  "0 0" "$(cc_case 1 "$V2" "$V3" "$ATT")"
 exp "a real error alongside them still fails the item"    "1 1" "$(cc_case 1 "$V1" "$NOSPC")"
+exp "an unrelated missing destination folder still fails"  "1 1" "$(cc_case 1 "$V2" "$UNREL")"
 exp "a vanish-only log with another exit code still fails" "1 7" "$(cc_case 7 "$V1")"
 unset -f cold_only_vanished cold_items debug rclone_stub backup_ColdCopy
 rm -rf "$CCT"

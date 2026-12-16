@@ -309,16 +309,49 @@ cold_items() {
 # eleven good items and a twelfth whose copy was fine but for files that no
 # longer existed. A retry cannot fix that, since each pass finds new ones.
 #
-# So this answers yes only when the log has errors and EVERY one of them is on
-# the list below. Anything else -- a disk full, a permission, a token, a hash
-# mismatch, a vanished DESTINATION -- still fails the item. The rclone "Attempt
-# N/M failed" summaries are skipped because they only restate the last error.
-cold_vanished_re=': (Failed to copy: failed to open source object: pcloud error: (File not found\. \(2009\)|404 Not Found \(404\))|Failed to update directory timestamp or metadata: chtimes .*: no such file or directory|failed to set directory modtime: .*: no such file or directory|not deleting (files|directories) as there were IO errors)$'
-cold_only_vanished() {
-	local errors
-	errors=$(grep -E '^[0-9/]+ [0-9:]+ (ERROR|CRITICAL) *:' "$1" | grep -vE '^[0-9/]+ [0-9:]+ ERROR : Attempt [0-9]+/[0-9]+ failed with ')
-	[ -n "$errors" ] || return 1
-	! printf '%s\n' "$errors" | grep -vqE "$cold_vanished_re"
+# So this answers yes only when the log has errors and EVERY one of them is one
+# of these:
+#   - a source file that could not be opened because pCloud says it is gone;
+#   - a chtimes "no such file or directory" on a destination folder, but only
+#     one inside this item's destination AND an ancestor of a source file that
+#     vanished in the same log. That folder was never created because the files
+#     it would have held were gone. A destination folder that disappeared for
+#     any other reason has no vanished file under it, and still fails the item;
+#   - "not deleting ... as there were IO errors", which follows from the above.
+# Anything else -- a disk full, a permission, a token, a hash mismatch -- still
+# fails the item. The rclone "Attempt N/M failed" summaries are skipped because
+# they only restate the last error.
+#
+# On a yes it prints how many source files vanished, for the caller's warning.
+cold_only_vanished() { # <rclone log> <the item's destination root>
+	awk -v root="${2%/}/" '
+		/^[0-9\/]+ [0-9:]+ ERROR : Attempt [0-9]+\/[0-9]+ failed with / { next }
+		!/^[0-9\/]+ [0-9:]+ (ERROR|CRITICAL) *:/ { next }
+		{ errors++ }
+		/: Failed to copy: failed to open source object: pcloud error: (File not found\. \(2009\)|404 Not Found \(404\))$/ {
+			p = $0
+			sub(/^[0-9\/]+ [0-9:]+ ERROR : /, "", p)
+			sub(/: Failed to copy: failed to open source object: .*$/, "", p)
+			gone++
+			# Every ancestor folder of the vanished file, relative to the item.
+			while ((i = match(p, /\/[^\/]*$/)) > 0) { p = substr(p, 1, i - 1); held[p] = 1 }
+			next
+		}
+		/: not deleting (files|directories) as there were IO errors$/ { next }
+		/: (Failed to update directory timestamp or metadata|failed to set directory modtime: .*): chtimes .*: no such file or directory$/ {
+			d = $0
+			sub(/^.*chtimes /, "", d)
+			sub(/: no such file or directory$/, "", d)
+			if (index(d, root) != 1) { bad++; next }
+			dirs[substr(d, length(root) + 1)] = 1
+			next
+		}
+		{ bad++ }
+		END {
+			if (!errors || bad || !gone) exit 1
+			for (d in dirs) if (!(d in held)) exit 1
+			print gone
+		}' "$1"
 }
 
 backup_ColdCopy() {
@@ -326,7 +359,7 @@ backup_ColdCopy() {
 	debug "Debug: copying pCloud to the cold drive at $cold_dest"
 	echo
 
-	local failed=0 item started finished status marker_body free_pct fast_list
+	local failed=0 item started finished status marker_body free_pct fast_list gone
 	local attic="$cold_dest/attic/$(date +%F)"
 	local rclone_log="/tmp/cold-rclone.$$"
 
@@ -419,8 +452,8 @@ backup_ColdCopy() {
 		# Only exit 1, rclone's "some errors". Its other codes name a class of
 		# failure (3 directory not found, 7 fatal, 8 transfer limit) that a
 		# vanished file never produces.
-		if [ $status -eq 1 ] && cold_only_vanished "$rclone_log"; then
-			echo "Warning: rclone exited 1 on $item only because $(grep -cE "$cold_vanished_re" "$rclone_log") source files or folders vanished while it ran; counting it as a clean copy"
+		if [ $status -eq 1 ] && gone=$(cold_only_vanished "$rclone_log" "$cold_dest/pcloud/$item"); then
+			echo "Warning: rclone exited 1 on $item only because $gone source files vanished while it ran; counting it as a clean copy"
 			status=0
 		fi
 
