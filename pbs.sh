@@ -295,13 +295,73 @@ cold_items() {
 	done
 }
 
+# Was every error in an rclone log a source file that vanished mid-run?
+#
+# Backups/Servers holds the hosts' one-way copies of their live trees, and those
+# keep landing while this runs: dolza's and breetai's seat state, lock files and
+# container stores, plus the dated Projects-deleted folders their own syncs
+# create and prune. The item is ~600k files and a pass over it takes hours, so
+# a file listed at the start is routinely gone by the time it is opened. The
+# 2026-12-02 run failed on nothing else: rclone's three attempts logged 5957,
+# 1934 and 526 errors, every one a 404/"File not found" opening the source or a
+# chtimes on the destination folder those missing files would have created. It
+# exited 1, the marker said failed, and Cold Copy Freshness went CRITICAL with
+# eleven good items and a twelfth whose copy was fine but for files that no
+# longer existed. A retry cannot fix that, since each pass finds new ones.
+#
+# So this answers yes only when the log has errors and EVERY one of them is one
+# of these:
+#   - a source file that could not be opened because pCloud says it is gone;
+#   - a chtimes "no such file or directory" on a destination folder, but only
+#     one inside this item's destination AND an ancestor of a source file that
+#     vanished in the same log. That folder was never created because the files
+#     it would have held were gone. A destination folder that disappeared for
+#     any other reason has no vanished file under it, and still fails the item;
+#   - "not deleting ... as there were IO errors", which follows from the above.
+# Anything else -- a disk full, a permission, a token, a hash mismatch -- still
+# fails the item. The rclone "Attempt N/M failed" summaries are skipped because
+# they only restate the last error.
+#
+# On a yes it prints how many source files vanished, for the caller's warning.
+cold_only_vanished() { # <rclone log> <the item's destination root>
+	awk -v root="${2%/}/" '
+		/^[0-9\/]+ [0-9:]+ ERROR : Attempt [0-9]+\/[0-9]+ failed with / { next }
+		!/^[0-9\/]+ [0-9:]+ (ERROR|CRITICAL) *:/ { next }
+		{ errors++ }
+		/: Failed to copy: failed to open source object: pcloud error: (File not found\. \(2009\)|404 Not Found \(404\))$/ {
+			p = $0
+			sub(/^[0-9\/]+ [0-9:]+ ERROR : /, "", p)
+			sub(/: Failed to copy: failed to open source object: .*$/, "", p)
+			gone++
+			# Every ancestor folder of the vanished file, relative to the item.
+			while ((i = match(p, /\/[^\/]*$/)) > 0) { p = substr(p, 1, i - 1); held[p] = 1 }
+			next
+		}
+		/: not deleting (files|directories) as there were IO errors$/ { next }
+		/: (Failed to update directory timestamp or metadata|failed to set directory modtime: .*): chtimes .*: no such file or directory$/ {
+			d = $0
+			sub(/^.*chtimes /, "", d)
+			sub(/: no such file or directory$/, "", d)
+			if (index(d, root) != 1) { bad++; next }
+			dirs[substr(d, length(root) + 1)] = 1
+			next
+		}
+		{ bad++ }
+		END {
+			if (!errors || bad || !gone) exit 1
+			for (d in dirs) if (!(d in held)) exit 1
+			print gone
+		}' "$1"
+}
+
 backup_ColdCopy() {
 	echo
 	debug "Debug: copying pCloud to the cold drive at $cold_dest"
 	echo
 
-	local failed=0 item started finished status marker_body free_pct
+	local failed=0 item started finished status marker_body free_pct fast_list gone
 	local attic="$cold_dest/attic/$(date +%F)"
+	local rclone_log="/tmp/cold-rclone.$$"
 
 	# COLD_HOST names this host in the marker, and must be STABLE, because the
 	# marker's name is derived from it: a host that renames itself leaves an
@@ -369,29 +429,33 @@ backup_ColdCopy() {
 		# No --fast-list on Backups/Servers: it is ~603k files and fast-list
 		# holds every entry in memory at once. backup_Servers omits it for the
 		# same reason (2.5.2).
-		if [ "$item" = "Backups/Servers" ]
-		then
+		fast_list=--fast-list
+		[ "$item" = "Backups/Servers" ] && fast_list=
+
+		# rclone logs to stderr. tee keeps it in the journal and also gives
+		# cold_only_vanished a copy to judge; rclone's own status is the pipe's
+		# first.
+		{
 			/usr/bin/rclone sync --skip-links \
 				--human-readable \
+				$fast_list \
 				--checkers $rclone_checkers \
 				--transfers $rclone_transfers \
 				$rclone_stats \
 				--config /etc/rclone.conf \
 				--backup-dir "$attic/$item" \
-				pcloud:"$item" "$cold_dest/pcloud/$item"
-		else
-			/usr/bin/rclone sync --skip-links \
-				--human-readable \
-				--fast-list \
-				--checkers $rclone_checkers \
-				--transfers $rclone_transfers \
-				$rclone_stats \
-				--config /etc/rclone.conf \
-				--backup-dir "$attic/$item" \
-				pcloud:"$item" "$cold_dest/pcloud/$item"
-		fi
-		status=$?
+				pcloud:"$item" "$cold_dest/pcloud/$item" 2>&1 >&3 3>&- | tee "$rclone_log" >&2 3>&-
+			status=${PIPESTATUS[0]}
+		} 3>&1
 		finished=$(date +%s)
+
+		# Only exit 1, rclone's "some errors". Its other codes name a class of
+		# failure (3 directory not found, 7 fatal, 8 transfer limit) that a
+		# vanished file never produces.
+		if [ $status -eq 1 ] && gone=$(cold_only_vanished "$rclone_log" "$cold_dest/pcloud/$item"); then
+			echo "Warning: rclone exited 1 on $item only because $gone source files vanished while it ran; counting it as a clean copy"
+			status=0
+		fi
 
 		if [ $status -ne 0 ]; then
 			echo "Error: rclone exited $status synchronizing $item to $cold_dest"
@@ -408,7 +472,7 @@ ColdCopy|$item|$hostname|$started|$finished|$status"
 			/usr/bin/rclone rcat --config /etc/rclone.conf \
 			"$markers/ColdCopy.$hostname" || failed=1
 	done < "$item_list"
-	rm -f "$item_list"
+	rm -f "$item_list" "$rclone_log"
 
 	# The attic only grows. Say so while there is still room to act, because the
 	# alternative is finding out when a sync fails for want of space.
