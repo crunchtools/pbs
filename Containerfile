@@ -1,7 +1,7 @@
 FROM registry.access.redhat.com/ubi10/ubi-minimal
 
 LABEL name="pbs" \
-      version="3.1.0" \
+      version="3.1.1" \
       summary="Personal Backup System" \
       description="Containerized backup system using rclone and SQLite" \
       maintainer="crunchtools.com" \
